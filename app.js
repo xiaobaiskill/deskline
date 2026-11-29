@@ -1,5 +1,9 @@
-/* Deskline 20261126.3 */
+/* Deskline 20261129.10 */
+const PAGE_VERSION = "20261129.10";
 const STORAGE_KEY = "deskline.v1";
+const DESKS_KEY = "deskline.desks";
+const MEMORY_KEY = "deskline.memory";
+const REVIEW_GAPS = [1, 2, 4, 7, 15, 30];
 
 const INKS = ["", "#f4efe6", "#1c1915", "#e0a15a", "#e07a5f", "#8fbf9f", "#7eb6d6", "#e3b4d0"];
 const MARKS = ["", "rgba(224,161,90,0.35)", "rgba(224,122,95,0.35)", "rgba(126,182,214,0.38)", "rgba(143,191,159,0.38)", "rgba(0,0,0,0.35)"];
@@ -16,13 +20,10 @@ const bgCaption = document.getElementById("bgCaption");
 const bgPrev = document.getElementById("bgPrev");
 const bgNext = document.getElementById("bgNext");
 
-const NATIVE_W = window.screen.width;
-const NATIVE_H = window.screen.height;
-let screenW = NATIVE_W;
-let screenH = NATIVE_H;
-let sizeKey = "native";
+let screenW = 1920;
+let screenH = 1080;
+let sizeKey = "1920x1080";
 const SIZE_PRESETS = [
-  { key: "native" },
   { key: "1280x800", w: 1280, h: 800 },
   { key: "1440x900", w: 1440, h: 900 },
   { key: "1920x1080", w: 1920, h: 1080 },
@@ -44,6 +45,11 @@ let toastTimer = 0;
 let saveTimer = 0;
 let gesture = null;
 const imageCache = new Map();
+let desks = { current: "home", items: [] };
+let memory = new Map();
+let undoStack = [];
+let restoring = false;
+let customBgUrl = "";
 
 function toast(message, ms = 3400) {
   toastEl.hidden = false;
@@ -80,11 +86,20 @@ function serialize() {
 }
 
 function save() {
+  if (restoring) return;
+  const snap = serialize();
+  const desk = currentDesk();
+  if (desk) {
+    desk.bg = snap.bg;
+    desk.notes = snap.notes;
+  }
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(serialize()));
+    localStorage.setItem(DESKS_KEY, JSON.stringify(desks));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(snap));
   } catch (err) {
     console.warn(err);
   }
+  recordBoard();
 }
 
 function loadState() {
@@ -99,12 +114,183 @@ function loadState() {
   }
 }
 
+function currentDesk() {
+  return desks.items.find((item) => item.id === desks.current) || desks.items[0] || null;
+}
+
+function loadDesks() {
+  try {
+    const data = JSON.parse(localStorage.getItem(DESKS_KEY) || "null");
+    if (data && Array.isArray(data.items) && data.items.length && data.items.every((item) => item && item.id && Array.isArray(item.notes))) {
+      desks = { current: data.current || data.items[0].id, items: data.items };
+      if (!desks.items.some((item) => item.id === desks.current)) desks.current = desks.items[0].id;
+      const home = desks.items.find((item) => item.id === "home" || item.name === "我的桌面");
+      if (home) desks.current = home.id;
+      return;
+    }
+  } catch {
+    /* fall through to the older single board */
+  }
+  const legacy = loadState();
+  desks = {
+    current: "home",
+    items: [{
+      id: "home",
+      name: "我的桌面",
+      bg: (legacy && legacy.bg) || "",
+      notes: legacy ? legacy.notes : null,
+    }],
+  };
+}
+
+function dayStamp(date = new Date()) {
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+function shiftDay(stamp, days) {
+  const [year, month, day] = stamp.split("-").map(Number);
+  const date = new Date(year, month - 1, day);
+  date.setDate(date.getDate() + days);
+  return dayStamp(date);
+}
+
+function daysBetween(from, to) {
+  const [y1, m1, d1] = from.split("-").map(Number);
+  const [y2, m2, d2] = to.split("-").map(Number);
+  return Math.round((new Date(y2, m2 - 1, d2) - new Date(y1, m1 - 1, d1)) / 86400000);
+}
+
+function shortDay(stamp) {
+  const [, month, day] = stamp.split("-");
+  return lang === "en" ? `${Number(month)}/${Number(day)}` : `${Number(month)}月${Number(day)}日`;
+}
+
+function loadMemory() {
+  memory = new Map();
+  try {
+    const data = JSON.parse(localStorage.getItem(MEMORY_KEY) || "{}");
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    for (const [word, rec] of Object.entries(data)) {
+      if (!rec || typeof rec.first !== "string" || typeof rec.last !== "string" || typeof rec.due !== "string") continue;
+      memory.set(String(word).toLowerCase(), {
+        first: rec.first,
+        last: rec.last,
+        reps: Math.max(1, Number(rec.reps) || 1),
+        due: rec.due,
+      });
+    }
+  } catch {
+    memory = new Map();
+  }
+}
+
+function saveMemory() {
+  const data = {};
+  for (const [word, rec] of memory) data[word] = rec;
+  try {
+    localStorage.setItem(MEMORY_KEY, JSON.stringify(data));
+  } catch (err) {
+    console.warn(err);
+  }
+}
+
+function touchWord(word) {
+  const key = String(word || "").trim().toLowerCase();
+  if (!key || !WORD_INDEX.has(key)) return false;
+  const today = dayStamp();
+  const rec = memory.get(key);
+  if (!rec) {
+    memory.set(key, { first: today, last: today, reps: 1, due: shiftDay(today, REVIEW_GAPS[0]) });
+    return true;
+  }
+  if (rec.last === today) return false;
+  rec.last = today;
+  rec.reps += 1;
+  const gap = REVIEW_GAPS[Math.min(rec.reps - 1, REVIEW_GAPS.length - 1)];
+  rec.due = shiftDay(today, gap);
+  return true;
+}
+
+function boardWords() {
+  return new Set(
+    [...board.querySelectorAll(".note[data-word]")].map((note) => note.dataset.word),
+  );
+}
+
+function recordBoard() {
+  if (restoring || !WORD_INDEX.size) return;
+  let changed = false;
+  for (const word of boardWords()) {
+    if (touchWord(word)) changed = true;
+  }
+  if (changed) saveMemory();
+  renderReview();
+}
+
+function dueCards(skip) {
+  const today = dayStamp();
+  const cards = [];
+  for (const [word, rec] of memory) {
+    if (rec.due > today || (skip && skip.has(word))) continue;
+    const card = cardByWord(word);
+    if (card) cards.push({ card, due: rec.due });
+  }
+  cards.sort((a, b) => (a.due < b.due ? -1 : a.due > b.due ? 1 : String(a.card[0]).localeCompare(String(b.card[0]))));
+  return cards.map((item) => item.card);
+}
+
+function pushUndo() {
+  if (restoring) return;
+  undoStack.push(JSON.stringify(serialize()));
+  if (undoStack.length > 30) undoStack.shift();
+}
+
+function undo() {
+  const raw = undoStack.pop();
+  if (!raw) return;
+  const data = JSON.parse(raw);
+  restoring = true;
+  clearNotes();
+  (data.notes || []).forEach((note) => createNote(note, true));
+  restoring = false;
+  if (data.bg && data.bg !== bgId) applyBackgroundFile(data.bg, true);
+  save();
+  syncEmpty();
+}
+
+function closePops(except) {
+  for (const id of ["screenMenu", "langMenu", "wordHits"]) {
+    if (id === except) continue;
+    const menu = document.getElementById(id);
+    if (menu) menu.hidden = true;
+  }
+  document.getElementById("screenSize").setAttribute("aria-expanded", except === "screenMenu" ? "true" : "false");
+  document.getElementById("lang").setAttribute("aria-expanded", except === "langMenu" ? "true" : "false");
+}
+
+function openPop(menu, anchor) {
+  closePops(menu.id);
+  if (menu.parentElement !== document.body) document.body.appendChild(menu);
+  menu.hidden = false;
+  const rect = anchor.getBoundingClientRect();
+  const width = Math.max(rect.width, 160);
+  let left = rect.left;
+  if (left + width > window.innerWidth - 12) left = window.innerWidth - 12 - width;
+  menu.style.top = `${Math.round(rect.bottom + 6)}px`;
+  menu.style.left = `${Math.round(Math.max(8, left))}px`;
+  menu.style.width = `${Math.round(width)}px`;
+  if (menu.id === "screenMenu") document.getElementById("screenSize").setAttribute("aria-expanded", "true");
+  if (menu.id === "langMenu") document.getElementById("lang").setAttribute("aria-expanded", "true");
+}
+
 const STR = {
   zh: {
     title: "Deskline · 英语壁纸",
     meta: "屏幕 {w} × {h} · 壁纸 {pw} × {ph} · 已保存在这台电脑上",
-    addJunior: "初中 1500",
-    addSenior: "高中 2000",
+    addJunior: "初中",
+    addSenior: "高中",
     custom: "自定义",
     addText: "文本",
     addLine: "句子",
@@ -124,8 +310,8 @@ const STR = {
     text: "文本",
     native: "本机",
     useCustom: "使用",
-    addJuniorCount: "1500 个词",
-    addSeniorCount: "2000 个词",
+    addJuniorCount: "初中词",
+    addSeniorCount: "高中词",
     badSize: "宽和高请填 640 到 7680 之间的数字。",
     prevBg: "上一张背景",
     nextBg: "下一张背景",
@@ -175,12 +361,45 @@ const STR = {
     notReady: "页面没有准备好",
     textSeed: "在这里写一句英语。",
     langBtn: "EN",
+    search: "查单词",
+    todayFive: "今日 5 词",
+    reviewCount: "该复习 {n}",
+    reviewEmpty: "今天没有到复习时间的词。屏幕上的词会按 1、2、4、7、15、30 天再出现。",
+    reviewNone: "单词放到屏幕上之后，会按遗忘曲线记下来。",
+    reviewTitle: "到了该再看一次的单词",
+    reviewToday: "今天",
+    reviewLate: "过了 {n} 天",
+    reviewBack: "{word} 放回屏幕，{due} 再看",
+    speak: "读",
+    speakTitle: "朗读这张单词卡，再点一次停止",
+    swapLine: "换一句",
+    swapTitle: "换成另一句例句",
+    deskNew: "新建",
+    deskRename: "改名",
+    deskDefault: "新桌面",
+    deskNamePrompt: "这个桌面叫什么？",
+    deskRenamePrompt: "改成什么名字？",
+    deskAria: "桌面",
+    myPhoto: "我的图片",
+    addPhoto: "上传图片",
+    cornerReplace: "更换图片",
+    cornerHint: "上传图片",
+    searchMiss: "词库里没有「{q}」",
+    searchNear: "没有「{q}」这个词，下面是带它的",
+    photoFail: "这张照片没有存下来",
+    photoReplace: "双击可换一张",
+    pickWord: "先点一下一张单词卡",
+    boardFull: "这批词已经在屏幕上了",
+    todayPlaced: "今日 {n} 个词已经放上桌面",
+    todayMix: "放上 {n} 个词，其中 {m} 个到了复习时间",
+    todayQuiet: "今天没有新词要放，也还没到复习时间",
+    noSpeech: "这台浏览器读不了单词",
   },
   en: {
     title: "Deskline · English wallpaper",
     meta: "Screen {w} × {h} · Wallpaper {pw} × {ph} · Saved on this computer",
-    addJunior: "Junior 1500",
-    addSenior: "Senior 2000",
+    addJunior: "Junior",
+    addSenior: "Senior",
     custom: "Custom",
     addText: "Text",
     addLine: "Sentence",
@@ -200,8 +419,8 @@ const STR = {
     text: "Text",
     native: "This Mac",
     useCustom: "Use",
-    addJuniorCount: "1,500 words",
-    addSeniorCount: "2,000 words",
+    addJuniorCount: "Junior words",
+    addSeniorCount: "Senior words",
     badSize: "Enter a width and height from 640 to 7680.",
     prevBg: "Previous background",
     nextBg: "Next background",
@@ -251,6 +470,39 @@ const STR = {
     notReady: "The page is not ready",
     textSeed: "Write an English sentence here.",
     langBtn: "中文",
+    search: "Search words",
+    todayFive: "Today, 5 words",
+    reviewCount: "Review {n}",
+    reviewEmpty: "Nothing is due today. Words on the screen return after 1, 2, 4, 7, 15 and 30 days.",
+    reviewNone: "Words are remembered from the day they first appear on the screen.",
+    reviewTitle: "Words that are due to be seen again",
+    reviewToday: "Today",
+    reviewLate: "{n} days late",
+    reviewBack: "{word} is back on the screen. Next look: {due}",
+    speak: "Read",
+    speakTitle: "Read this card. Click again to stop.",
+    swapLine: "New line",
+    swapTitle: "Use another example sentence",
+    deskNew: "New",
+    deskRename: "Rename",
+    deskDefault: "New desk",
+    deskNamePrompt: "What should this desk be called?",
+    deskRenamePrompt: "Rename this desk",
+    deskAria: "Desks",
+    myPhoto: "My picture",
+    addPhoto: "Upload",
+    cornerReplace: "Replace picture",
+    cornerHint: "Upload a picture",
+    searchMiss: "「{q}」 is not in the word list",
+    searchNear: "No word 「{q}」. These mention it",
+    photoFail: "This photo could not be saved",
+    photoReplace: "Double-click to replace",
+    pickWord: "Select a word card first",
+    boardFull: "These words are already on the screen",
+    todayPlaced: "{n} words are on today's desk",
+    todayMix: "{n} words placed, {m} of them were due",
+    todayQuiet: "Nothing new to place, and nothing is due yet",
+    noSpeech: "This browser cannot read words aloud",
   },
 };
 
@@ -264,7 +516,7 @@ function tf(key, vars) {
 
 // Gloss and phonetic fields in words.json are adapted from ECDICT (MIT). See words.LICENSE.
 async function loadWords() {
-  const response = await fetch("/words.json");
+  const response = await fetch(`/words.json?v=${PAGE_VERSION}`, { cache: "no-cache" });
   if (!response.ok) throw new Error(t("noWords"));
   const data = await response.json();
   if (!data || !Array.isArray(data.junior) || !Array.isArray(data.senior)) throw new Error(t("noWords"));
@@ -318,12 +570,58 @@ function nextCard(deck) {
   const used = new Set(
     [...board.querySelectorAll(".note .word")].map((el) => el.textContent.trim().toLowerCase()),
   );
-  let pool = cards.filter((card) => !used.has(String(card[0]).toLowerCase()) && String(card[0]).toLowerCase() !== lastCardWord);
-  if (!pool.length) pool = cards.filter((card) => String(card[0]).toLowerCase() !== lastCardWord);
-  if (!pool.length) pool = cards;
-  const card = pool[Math.floor(Math.random() * pool.length)];
+  const pool = cards.filter((card) => {
+    const key = String(card[0]).toLowerCase();
+    return !used.has(key) && key !== lastCardWord;
+  });
+  const fallback = pool.length ? pool : cards.filter((card) => !used.has(String(card[0]).toLowerCase()));
+  if (!fallback.length) return null;
+  const card = fallback[Math.floor(Math.random() * fallback.length)];
   lastCardWord = String(card[0]).toLowerCase();
   return card;
+}
+
+function pickFresh(count, skip) {
+  const pool = [];
+  const seen = new Set();
+  for (const card of [...WORD_JUNIOR, ...WORD_SENIOR]) {
+    const key = String(card[0]).toLowerCase();
+    if (seen.has(key) || (skip && skip.has(key)) || memory.has(key)) continue;
+    seen.add(key);
+    pool.push(card);
+  }
+  for (let i = pool.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+  return pool.slice(0, count);
+}
+
+function todayFive() {
+  if (!WORD_INDEX.size) {
+    toast(t("noWords"));
+    return;
+  }
+  const used = boardWords();
+  const due = dueCards(used);
+  const cards = due.slice(0, 5);
+  if (cards.length < 5) cards.push(...pickFresh(5 - cards.length, new Set([...used, ...cards.map((card) => String(card[0]).toLowerCase())])));
+  if (!cards.length) {
+    toast(memory.size ? t("todayQuiet") : t("boardFull"));
+    return;
+  }
+  pushUndo();
+  const spots = [[0.05, 0.08], [0.52, 0.08], [0.05, 0.4], [0.52, 0.4], [0.05, 0.7]];
+  const dueCount = Math.min(due.length, cards.length);
+  cards.forEach((card, index) => {
+    const [x, y] = spots[index];
+    createNote({
+      x, y, w: 0.42, html: cardHTML(card), word: card[0], size: 26, plate: index % 2 ? "paper" : "glass",
+    }, true);
+  });
+  relaxOverlaps();
+  save();
+  toast(dueCount ? tf("todayMix", { n: cards.length, m: dueCount }) : tf("todayPlaced", { n: cards.length }));
 }
 
 function nextCardPlate() {
@@ -339,22 +637,24 @@ function sentenceTemplate() {
 function loadCanvasSize() {
   try {
     const saved = JSON.parse(localStorage.getItem("deskline.size") || "null");
-    if (!saved) return;
+    if (!saved || saved.key === "native") return;
+    const preset = SIZE_PRESETS.find((item) => item.key === saved.key);
+    if (preset) {
+      screenW = preset.w;
+      screenH = preset.h;
+      sizeKey = preset.key;
+      return;
+    }
     const width = Math.round(Number(saved.w));
     const height = Math.round(Number(saved.h));
     if (width >= 640 && height >= 400 && width <= 7680 && height <= 4320) {
       screenW = width;
       screenH = height;
-      sizeKey = saved.key || "custom";
+      sizeKey = "custom";
     }
   } catch {
-    /* keep the native screen */
+    /* keep 1920×1080 */
   }
-}
-
-function presetSize(preset) {
-  if (preset.key === "native") return [NATIVE_W, NATIVE_H];
-  return [preset.w, preset.h];
 }
 
 function setCanvasSize(width, height, key) {
@@ -369,61 +669,65 @@ function setCanvasSize(width, height, key) {
   sizeKey = key || "custom";
   localStorage.setItem("deskline.size", JSON.stringify({ w, h, key: sizeKey }));
   syncSizePicks();
+  closePops();
   fit();
 }
 
 function syncSizePicks() {
-  const select = document.getElementById("screenSize");
-  const known = SIZE_PRESETS.some((preset) => preset.key === sizeKey);
-  for (const preset of SIZE_PRESETS) {
-    const option = select.querySelector(`option[value="${preset.key}"]`);
-    if (!option) continue;
-    const [w, h] = presetSize(preset);
-    option.textContent = preset.key === "native" ? `${t("native")}  ${w}×${h}` : `${w}×${h}`;
-  }
-  const custom = select.querySelector('option[value="custom"]');
+  const trigger = document.getElementById("screenSize");
+  trigger.textContent = sizeKey === "custom" ? `${t("custom")}  ${screenW}×${screenH}` : `${screenW}×${screenH}`;
+  document.getElementById("screenOptions").querySelectorAll("button").forEach((button) => {
+    button.setAttribute("aria-pressed", button.dataset.size === sizeKey ? "true" : "false");
+  });
+  const custom = document.querySelector('#screenOptions button[data-size="custom"]');
   if (custom) custom.textContent = t("custom");
-  select.value = known ? sizeKey : "custom";
-  document.getElementById("customSize").hidden = select.value !== "custom";
+  document.getElementById("customSize").hidden = sizeKey !== "custom";
   const width = document.getElementById("customW");
   const height = document.getElementById("customH");
-  if (document.activeElement !== width) width.value = String(screenW);
-  if (document.activeElement !== height) height.value = String(screenH);
+  if (width && document.activeElement !== width) width.value = String(screenW);
+  if (height && document.activeElement !== height) height.value = String(screenH);
 }
 
-function onScreenPick() {
-  const key = document.getElementById("screenSize").value;
+function chooseScreenSize(key) {
   if (key === "custom") {
     sizeKey = "custom";
     document.getElementById("customSize").hidden = false;
+    syncSizePicks();
+    openPop(document.getElementById("screenMenu"), document.getElementById("screenSize"));
     return;
   }
   const preset = SIZE_PRESETS.find((item) => item.key === key);
-  const [w, h] = presetSize(preset);
-  setCanvasSize(w, h, key);
+  if (!preset) return;
+  setCanvasSize(preset.w, preset.h, preset.key);
 }
 
 function buildScreenPicks() {
-  const select = document.getElementById("screenSize");
-  select.replaceChildren();
+  const box = document.getElementById("screenOptions");
+  box.replaceChildren();
   for (const preset of SIZE_PRESETS) {
-    const option = document.createElement("option");
-    option.value = preset.key;
-    select.appendChild(option);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.size = preset.key;
+    button.textContent = `${preset.w}×${preset.h}`;
+    button.addEventListener("click", () => chooseScreenSize(preset.key));
+    box.appendChild(button);
   }
-  const custom = document.createElement("option");
-  custom.value = "custom";
-  select.appendChild(custom);
-  select.addEventListener("change", onScreenPick);
+  const custom = document.createElement("button");
+  custom.type = "button";
+  custom.dataset.size = "custom";
+  custom.textContent = t("custom");
+  custom.addEventListener("click", () => chooseScreenSize("custom"));
+  box.appendChild(custom);
   syncSizePicks();
 }
 
 function fit() {
-  const style = getComputedStyle(stage);
+  const frame = document.getElementById("stageFit") || stage;
+  const style = getComputedStyle(frame);
   const padX = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight);
   const padY = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
-  const availW = Math.max(200, stage.clientWidth - padX);
-  const availH = Math.max(160, stage.clientHeight - padY);
+  const availW = Math.max(200, frame.clientWidth - padX);
+  const availH = Math.max(160, frame.clientHeight - padY);
   const scale = Math.min(availW / screenW, availH / screenH);
   scaler.style.width = `${screenW * scale}px`;
   scaler.style.height = `${screenH * scale}px`;
@@ -539,6 +843,7 @@ function selectWordAt(body, x, y) {
 }
 
 function createNote(data, quiet) {
+  if (!quiet) pushUndo();
   const note = document.createElement("article");
   note.className = "note";
   note.dataset.x = String(data.x);
@@ -608,6 +913,7 @@ function startDrag(event, note) {
     top: parseFloat(note.style.top) || 0,
     scale: sc,
     moved: false,
+    before: JSON.stringify(serialize()),
   };
   try { note.setPointerCapture(event.pointerId); } catch { /* synthetic pointers have nothing to capture */ }
 }
@@ -622,6 +928,7 @@ function startResize(event, note) {
     x: event.clientX,
     width: parseFloat(note.style.width) || note.offsetWidth,
     scale: boardScale(),
+    before: JSON.stringify(serialize()),
   };
   try { note.setPointerCapture(event.pointerId); } catch { /* synthetic pointers have nothing to capture */ }
 }
@@ -653,6 +960,10 @@ function onPointerUp(event) {
   note.classList.remove("dragging");
   if (gesture.type === "drag" || gesture.type === "resize") {
     if (gesture.type === "resize" || gesture.moved) {
+      if (gesture.before) {
+        undoStack.push(gesture.before);
+        if (undoStack.length > 30) undoStack.shift();
+      }
       commitGeometry(note);
       save();
     }
@@ -781,6 +1092,7 @@ function setPlate(kind) {
     toast(t("pickNote"));
     return;
   }
+  pushUndo();
   if (kind) note.dataset.plate = kind;
   else delete note.dataset.plate;
   syncFormatState();
@@ -793,6 +1105,7 @@ function setAlign(align) {
     toast(t("pickNote"));
     return;
   }
+  pushUndo();
   if (align === "center") note.dataset.align = "center";
   else delete note.dataset.align;
   syncFormatState();
@@ -805,6 +1118,7 @@ function applyInline(command, value) {
     toast(t("pickNote"));
     return;
   }
+  pushUndo();
   if (note.classList.contains("editing")) {
     restoreSelection(note);
     if (selectionInside(note)) {
@@ -852,6 +1166,7 @@ function applySize(px) {
     toast(t("pickSize"));
     return;
   }
+  pushUndo();
   note.querySelector(".note-body").style.fontSize = `${px}px`;
   saveSoon();
 }
@@ -862,6 +1177,7 @@ function removeSelected() {
     toast(t("pickDelete"));
     return;
   }
+  pushUndo();
   if (note.classList.contains("editing")) endEdit();
   note.remove();
   selected = null;
@@ -879,6 +1195,7 @@ function clearNotes() {
 }
 
 function restoreSamples() {
+  pushUndo();
   clearNotes();
   for (const note of sampleNotes()) createNote(note, true);
   fit();
@@ -953,7 +1270,7 @@ function bgLabel(bg) {
 }
 
 async function fetchBackgrounds() {
-  const response = await fetch("/backgrounds/manifest.json");
+  const response = await fetch(`/backgrounds/manifest.json?v=${PAGE_VERSION}`, { cache: "no-cache" });
   if (!response.ok) throw new Error(t("noManifest"));
   const data = await response.json();
   if (!Array.isArray(data)) throw new Error(t("badManifest"));
@@ -1003,28 +1320,63 @@ function tuneInk(image) {
   board.style.setProperty("--muted", light ? "#5c5348" : "#ddd4c6");
 }
 
+function filmItems() {
+  return backgrounds.slice();
+}
+
+function syncCustomThumb() {
+  const btn = document.getElementById("customThumb");
+  const tip = document.getElementById("customThumbTip");
+  if (!btn || !tip) return;
+  const name = t(customBgUrl ? "cornerReplace" : "cornerHint");
+  tip.textContent = name;
+  btn.classList.toggle("has-photo", Boolean(customBgUrl));
+  btn.style.backgroundImage = customBgUrl ? `url("${customBgUrl}")` : "";
+  btn.setAttribute("aria-label", name);
+  btn.setAttribute("aria-pressed", bgId === "custom" ? "true" : "false");
+}
+
+function stepItems() {
+  const items = backgrounds.slice();
+  if (customBgUrl) items.unshift({ file: "custom", url: customBgUrl });
+  return items;
+}
+
+function itemLabel(item) {
+  if (!item || item.file === "custom") return t(customBgUrl ? "myPhoto" : "addPhoto");
+  return bgLabel(item);
+}
+
+function currentBgURL() {
+  if (bgId === "custom") return customBgUrl || "";
+  return bgId ? backgroundURL(bgId) : "";
+}
+
 function renderFilmstrip() {
   const film = document.getElementById("film");
-  const same = film.childElementCount === backgrounds.length
-    && [...film.children].every((btn, index) => btn.dataset.file === backgrounds[index].file);
-  if (!same) {
+  const items = filmItems();
+  const signature = items.map((item) => `${item.file}:${item.add ? "add" : "pic"}`).join("|");
+  if (film.dataset.sig !== signature) {
+    film.dataset.sig = signature;
     film.replaceChildren();
-    backgrounds.forEach((bg) => {
+    items.forEach((item) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "thumb";
-      btn.dataset.file = bg.file;
-      btn.style.backgroundImage = `url("${backgroundURL(bg.file)}")`;
-      btn.addEventListener("click", () => applyBackgroundFile(bg.file));
+      btn.dataset.file = item.file;
+      btn.style.backgroundImage = `url("${item.url || backgroundURL(item.file)}")`;
+      btn.addEventListener("click", () => applyBackgroundFile(item.file));
       film.appendChild(btn);
     });
   }
-  film.querySelectorAll(".thumb").forEach((btn, index) => {
-    const label = bgLabel(backgrounds[index]);
+  film.querySelectorAll(".thumb").forEach((btn) => {
+    const item = items.find((entry) => entry.file === btn.dataset.file);
+    const label = itemLabel(item);
     btn.title = label;
     btn.setAttribute("aria-label", label);
-    btn.setAttribute("aria-pressed", index === bgIndex ? "true" : "false");
+    btn.setAttribute("aria-pressed", btn.dataset.file === bgId ? "true" : "false");
   });
+  syncCustomThumb();
   centerActiveThumb(film.dataset.ready === "1");
   film.dataset.ready = "1";
 }
@@ -1047,19 +1399,38 @@ function centerActiveThumb(smooth) {
 }
 
 function updateCaption() {
-  const empty = backgrounds.length === 0;
-  bgPrev.disabled = empty;
-  bgNext.disabled = empty;
+  const items = filmItems();
+  const steppable = stepItems();
+  bgPrev.disabled = steppable.length === 0;
+  bgNext.disabled = steppable.length === 0;
   renderFilmstrip();
-  if (empty) {
-    bgCaption.textContent = t("noBg");
+  if (bgId === "custom") {
+    bgCaption.textContent = t(customBgUrl ? "myPhoto" : "addPhoto");
     return;
   }
-  const bg = backgrounds[bgIndex];
-  bgCaption.textContent = `${bgLabel(bg)}  ${bgIndex + 1}/${backgrounds.length}`;
+  if (!bgId) {
+    bgCaption.textContent = backgrounds.length ? "" : t("noBg");
+    return;
+  }
+  const index = items.findIndex((item) => item.file === bgId);
+  const item = items[index] || items[0];
+  bgCaption.textContent = `${itemLabel(item)}  ${Math.max(index, 0) + 1}/${items.length}`;
 }
 
 function applyBackgroundFile(name, quiet) {
+  if (name === "custom") {
+    if (!customBgUrl) {
+      pickCustomBg();
+      return;
+    }
+    bgIndex = -1;
+    bgId = "custom";
+    showBoardBackground(customBgUrl);
+    updateCaption();
+    ensureImage(customBgUrl).then(tuneInk).catch(() => {});
+    if (!quiet) save();
+    return;
+  }
   if (!backgrounds.length) {
     bgId = "";
     bgToken += 1;
@@ -1102,21 +1473,20 @@ function showBoardBackground(url) {
 
 async function stepBackground(delta) {
   try {
-    const files = await fetchBackgrounds();
-    const current = backgrounds[bgIndex] && backgrounds[bgIndex].file;
-    backgrounds = files;
-    const index = backgrounds.findIndex((bg) => bg.file === current);
-    bgIndex = index >= 0 ? index : 0;
+    backgrounds = await fetchBackgrounds();
   } catch (err) {
     toast(err.message || t("noBgDir"));
   }
-  if (!backgrounds.length) {
+  const items = stepItems();
+  if (!items.length) {
     applyBackgroundFile("", true);
     toast(t("addBgHint"), 4800);
     return;
   }
-  const next = (bgIndex + delta + backgrounds.length) % backgrounds.length;
-  applyBackgroundFile(backgrounds[next].file);
+  let index = items.findIndex((item) => item.file === bgId);
+  if (index < 0) index = 0;
+  const next = items[(index + delta + items.length) % items.length];
+  applyBackgroundFile(next.file);
 }
 
 function fillRoundRect(ctx, x, y, w, h, r) {
@@ -1310,9 +1680,10 @@ async function renderWallpaper() {
   if (!ctx) throw new Error(t("noCanvas"));
   ctx.fillStyle = "#141311";
   ctx.fillRect(0, 0, canvasW, canvasH);
-  if (bgId) {
+  const bgURL = currentBgURL();
+  if (bgURL) {
     try {
-      paintCover(ctx, await ensureImage(backgroundURL(bgId)), canvasW, canvasH);
+      paintCover(ctx, await ensureImage(bgURL), canvasW, canvasH);
     } catch (err) {
       console.warn(err);
     }
@@ -1490,7 +1861,8 @@ async function applyWallpaper() {
 }
 
 function onKeyDown(event) {
-  const typing = selected && selected.classList.contains("editing");
+  const field = event.target.closest && event.target.closest("input, textarea");
+  const typing = field || (selected && selected.classList.contains("editing"));
   if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
     event.preventDefault();
     applyWallpaper();
@@ -1511,12 +1883,22 @@ function onKeyDown(event) {
     applyInline("underline");
     return;
   }
+  if (!typing && (event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === "z") {
+    event.preventDefault();
+    undo();
+    return;
+  }
   if (!typing && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
     event.preventDefault();
     stepBackground(event.key === "ArrowLeft" ? -1 : 1);
     return;
   }
   if (event.key === "Escape") {
+    const popOpen = ["screenMenu", "langMenu", "wordHits"].some((id) => !document.getElementById(id).hidden);
+    if (popOpen) {
+      closePops();
+      return;
+    }
     if (document.body.classList.contains("previewing")) {
       document.body.classList.remove("previewing");
       syncPreviewButton();
@@ -1534,6 +1916,229 @@ function onKeyDown(event) {
   if (event.key === "Enter" && selected && !typing && !event.metaKey && !event.ctrlKey) {
     event.preventDefault();
     beginEdit(selected);
+  }
+}
+
+function searchWords(query) {
+  const q = String(query || "").trim().toLowerCase();
+  const exact = [];
+  const prefix = [];
+  const contains = [];
+  const meaning = [];
+  if (!q) return { query: q, exact, hits: [] };
+  for (const card of WORD_INDEX.values()) {
+    const word = String(card[0]).toLowerCase();
+    const gloss = `${card[3] || ""} ${card[4] || ""}`.toLowerCase();
+    if (word === q) exact.push(card);
+    else if (word.startsWith(q)) prefix.push(card);
+    else if (word.includes(q)) contains.push(card);
+    else if (gloss.includes(q)) meaning.push(card);
+  }
+  return { query: q, exact, hits: exact.concat(prefix, contains, meaning).slice(0, 8), near: !exact.length && !prefix.length };
+}
+
+function placeCard(card) {
+  const note = createNote({
+    x: 0.08, y: 0.12, w: 0.4, html: cardHTML(card), word: card[0], size: 28, plate: nextCardPlate(),
+  });
+  placeWithoutOverlap(note);
+}
+
+function renderHits(result) {
+  const box = document.getElementById("wordHits");
+  const cards = result.hits || [];
+  box.replaceChildren();
+  if (!result.query) {
+    box.hidden = true;
+    return;
+  }
+  if (!cards.length) {
+    const empty = document.createElement("p");
+    empty.className = "known-empty";
+    empty.textContent = tf("searchMiss", { q: result.query });
+    box.appendChild(empty);
+    openPop(box, document.getElementById("wordSearch"));
+    return;
+  }
+  if (result.near) {
+    const note = document.createElement("p");
+    note.className = "known-empty";
+    note.textContent = tf("searchNear", { q: result.query });
+    box.appendChild(note);
+  }
+  for (const card of cards) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "hit";
+    const meaning = lang === "en" ? card[4] : card[3];
+    btn.textContent = `${card[0]}  ${meaning}`;
+    btn.addEventListener("mousedown", (event) => event.preventDefault());
+    btn.addEventListener("click", () => {
+      placeCard(card);
+      const input = document.getElementById("wordSearch");
+      input.value = "";
+      box.hidden = true;
+    });
+    box.appendChild(btn);
+  }
+  openPop(box, document.getElementById("wordSearch"));
+}
+
+function renderReview() {
+  const due = dueCards(boardWords());
+  const button = document.getElementById("reviewCount");
+  if (button) button.textContent = tf("reviewCount", { n: due.length });
+  const list = document.getElementById("reviewList");
+  if (!list || list.hidden) return;
+  list.replaceChildren();
+  if (!due.length) {
+    const empty = document.createElement("p");
+    empty.className = "known-empty";
+    empty.textContent = memory.size ? t("reviewEmpty") : t("reviewNone");
+    list.appendChild(empty);
+    return;
+  }
+  const today = dayStamp();
+  for (const card of due) {
+    const key = String(card[0]).toLowerCase();
+    const rec = memory.get(key);
+    const late = rec ? daysBetween(rec.due, today) : 0;
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "chip";
+    const name = document.createElement("span");
+    const meaning = lang === "en" ? card[4] : card[3];
+    name.textContent = `${card[0]}  ${meaning}`;
+    const when = document.createElement("span");
+    when.className = "review-when";
+    when.textContent = late > 0 ? tf("reviewLate", { n: late }) : t("reviewToday");
+    chip.append(name, when);
+    chip.addEventListener("click", () => {
+      placeCard(card);
+      const next = memory.get(key);
+      toast(tf("reviewBack", { word: card[0], due: next ? shortDay(next.due) : "" }));
+    });
+    list.appendChild(chip);
+  }
+}
+
+function speakSelected() {
+  const note = selectedNote();
+  if (!note || !note.dataset.word) {
+    toast(t("pickWord"));
+    return;
+  }
+  if (!window.speechSynthesis) {
+    toast(t("noSpeech"));
+    return;
+  }
+  if (speechSynthesis.speaking) {
+    speechSynthesis.cancel();
+    return;
+  }
+  const example = note.querySelector(".ex");
+  const line = example ? example.textContent.trim() : "";
+  const utter = new SpeechSynthesisUtterance(line ? `${note.dataset.word}. ${line}` : note.dataset.word);
+  utter.lang = "en-US";
+  speechSynthesis.speak(utter);
+}
+
+function articleFor(word) {
+  return /^[aeiou]/i.test(word) ? "an" : "a";
+}
+
+function patternLines(card) {
+  const word = card[0];
+  const a = articleFor(word);
+  const own = String(card[5] || "").trim();
+  const bank = {
+    n: [`I saw ${a} ${word} on the way home.`, `This ${word} is worth remembering.`, `We talked about the ${word} after class.`],
+    v: [`I will ${word} it once more.`, `Please ${word} it in a real sentence.`, `They tried to ${word} it slowly.`],
+    adj: [`The room felt ${word}.`, `It looks ${word} this morning.`, `His answer was ${word}.`],
+    adv: [`She said it ${word}.`, `Please speak ${word}.`, `He finished ${word}.`],
+    prep: [`The book is ${word} the desk.`, `We walked ${word} the park.`, `Put it ${word} the box.`],
+    pron: [`${word} can say it clearly.`, `Use ${word} in this sentence.`],
+    conj: [`Stay here ${word} wait a minute.`, `I know the word, ${word} the sentence still needs work.`],
+    num: [`I counted ${word}.`, `The number is ${word}.`],
+    art: [`Use ${word} before a noun.`, `${word} is a small word.`],
+  };
+  const made = bank[card[2]] || [`Remember ${word}.`, `Say ${word} in a real sentence.`];
+  const lines = [];
+  if (own) lines.push(own);
+  for (const line of made) if (!lines.includes(line)) lines.push(line);
+  return lines;
+}
+
+function swapLine() {
+  const note = selectedNote();
+  if (!note || !note.dataset.word) {
+    toast(t("pickWord"));
+    return;
+  }
+  const card = WORD_INDEX.get(note.dataset.word);
+  const ex = note.querySelector(".ex");
+  if (!card || !ex) {
+    toast(t("pickWord"));
+    return;
+  }
+  pushUndo();
+  const lines = patternLines(card);
+  const current = ex.textContent.trim();
+  const found = lines.indexOf(current);
+  ex.textContent = lines[(found < 0 ? 0 : found + 1) % lines.length];
+  save();
+}
+
+function openFiles() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("deskline", 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains("files")) request.result.createObjectStore("files");
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function loadCustomBg() {
+  const db = await openFiles();
+  const blob = await new Promise((resolve, reject) => {
+    const tx = db.transaction("files", "readonly");
+    const request = tx.objectStore("files").get("customBg");
+    request.onsuccess = () => resolve(request.result || null);
+    request.onerror = () => reject(request.error);
+  });
+  db.close();
+  if (blob instanceof Blob) customBgUrl = URL.createObjectURL(blob);
+}
+
+async function storeCustomBg(blob) {
+  const db = await openFiles();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction("files", "readwrite");
+    tx.objectStore("files").put(blob, "customBg");
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+  if (customBgUrl) URL.revokeObjectURL(customBgUrl);
+  customBgUrl = URL.createObjectURL(blob);
+}
+
+function pickCustomBg() {
+  document.getElementById("customBg").click();
+}
+
+async function onCustomBg(event) {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  try {
+    await storeCustomBg(file);
+    applyBackgroundFile("custom");
+  } catch (err) {
+    console.warn(err);
+    toast(t("photoFail"));
   }
 }
 
@@ -1566,6 +2171,9 @@ function applyLanguage() {
     platePaper: "paper",
     remove: "remove",
     samples: "samples",
+    todayFive: "todayFive",
+    speak: "speak",
+    swapLine: "swapLine",
   };
   for (const [id, key] of Object.entries(text)) {
     const el = document.getElementById(id);
@@ -1581,19 +2189,26 @@ function applyLanguage() {
     plateBare: "plateBare",
     plateGlass: "plateGlass",
     platePaper: "platePaper",
+    speak: "speakTitle",
+    reviewCount: "reviewTitle",
+    swapLine: "swapTitle",
   };
   for (const [id, key] of Object.entries(titles)) {
     const el = document.getElementById(id);
     if (el) el.title = t(key);
   }
+  document.getElementById("wordSearch").placeholder = t("search");
+  const language = document.getElementById("lang");
+  language.textContent = lang === "en" ? "English" : "中文";
+  language.setAttribute("aria-label", lang === "en" ? "Language" : "语言");
+  document.querySelectorAll("#langMenu button").forEach((button) => {
+    button.setAttribute("aria-pressed", button.dataset.lang === lang ? "true" : "false");
+  });
   document.getElementById("screenHeading").textContent = t("screen");
   document.getElementById("wordsHeading").textContent = t("words");
   document.getElementById("textHeading").textContent = t("text");
   document.getElementById("customW").setAttribute("aria-label", lang === "en" ? "Width" : "宽度");
   document.getElementById("customH").setAttribute("aria-label", lang === "en" ? "Height" : "高度");
-  const language = document.getElementById("lang");
-  language.value = lang;
-  language.setAttribute("aria-label", lang === "en" ? "Language" : "语言");
   syncSizePicks();
   document.getElementById("bgPrev").setAttribute("aria-label", t("prevBg"));
   document.getElementById("bgNext").setAttribute("aria-label", t("nextBg"));
@@ -1614,6 +2229,7 @@ function applyLanguage() {
     btn.title = t("size");
   });
   refreshGlosses();
+  renderReview();
   updateMeta();
   updateCaption();
 }
@@ -1627,6 +2243,8 @@ function setLanguage(next) {
 
 async function init() {
   loadCanvasSize();
+  loadDesks();
+  loadMemory();
   buildChrome();
   buildScreenPicks();
   try {
@@ -1634,12 +2252,18 @@ async function init() {
   } catch (err) {
     toast(err.message || t("noWords"));
   }
-  const saved = loadState();
-  if (saved) saved.notes.forEach((note) => createNote(note, true));
+  try {
+    await loadCustomBg();
+  } catch (err) {
+    console.warn(err);
+  }
+  const desk = currentDesk();
+  const fresh = !desk || !Array.isArray(desk.notes);
+  if (desk && Array.isArray(desk.notes)) desk.notes.forEach((note) => createNote(note, true));
   else sampleNotes().forEach((note) => createNote(note, true));
   applyLanguage();
   fit();
-  if (!saved) relaxOverlaps();
+  if (fresh) relaxOverlaps();
   try {
     backgrounds = await fetchBackgrounds();
   } catch (err) {
@@ -1647,10 +2271,12 @@ async function init() {
     toast(err.message || t("noBgDir"));
   }
   const names = backgrounds.map((bg) => bg.file);
-  const wanted = saved && names.includes(saved.bg) ? saved.bg : names[0];
-  applyBackgroundFile(wanted || "", true);
+  const wanted = desk && desk.bg;
+  if (wanted === "custom" && customBgUrl) applyBackgroundFile("custom", true);
+  else applyBackgroundFile(wanted && names.includes(wanted) ? wanted : (names[0] || ""), true);
   fit();
-  if (!saved) save();
+  if (fresh || !localStorage.getItem(DESKS_KEY)) save();
+  else recordBoard();
   document.getElementById("format").addEventListener("mousedown", (event) => {
     if (event.target.closest("button")) event.preventDefault();
   });
@@ -1658,7 +2284,22 @@ async function init() {
     event.preventDefault();
     setCanvasSize(document.getElementById("customW").value, document.getElementById("customH").value, "custom");
   });
-  document.getElementById("lang").addEventListener("change", (event) => setLanguage(event.target.value));
+  document.getElementById("screenSize").addEventListener("click", () => {
+    const menu = document.getElementById("screenMenu");
+    if (menu.hidden) openPop(menu, document.getElementById("screenSize"));
+    else closePops();
+  });
+  document.getElementById("lang").addEventListener("click", () => {
+    const menu = document.getElementById("langMenu");
+    if (menu.hidden) openPop(menu, document.getElementById("lang"));
+    else closePops();
+  });
+  document.getElementById("langMenu").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-lang]");
+    if (!button) return;
+    setLanguage(button.dataset.lang);
+    closePops();
+  });
   document.getElementById("addText").addEventListener("click", () => {
     const note = createNote({ x: 0.08, y: 0.12, w: 0.34, html: `<div>${escapeHTML(t("textSeed"))}</div>`, size: 32 });
     placeWithoutOverlap(note);
@@ -1667,7 +2308,7 @@ async function init() {
   function addWordCard(deck) {
     const card = nextCard(deck);
     if (!card) {
-      toast(t("noWords"));
+      toast(WORD_INDEX.size ? t("boardFull") : t("noWords"));
       return;
     }
     const note = createNote({ x: 0.08, y: 0.12, w: 0.4, html: cardHTML(card), word: card[0], size: 28, plate: nextCardPlate() });
@@ -1675,6 +2316,27 @@ async function init() {
   }
   document.getElementById("addJunior").addEventListener("click", () => addWordCard("junior"));
   document.getElementById("addSenior").addEventListener("click", () => addWordCard("senior"));
+  document.getElementById("todayFive").addEventListener("click", todayFive);
+  document.getElementById("reviewCount").addEventListener("click", () => {
+    const list = document.getElementById("reviewList");
+    list.hidden = !list.hidden;
+    renderReview();
+  });
+  const wordSearch = document.getElementById("wordSearch");
+  wordSearch.addEventListener("input", () => renderHits(searchWords(wordSearch.value)));
+  wordSearch.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    const hits = searchWords(wordSearch.value).hits;
+    if (!hits[0]) return;
+    placeCard(hits[0]);
+    wordSearch.value = "";
+    document.getElementById("wordHits").hidden = true;
+  });
+  document.getElementById("speak").addEventListener("click", speakSelected);
+  document.getElementById("swapLine").addEventListener("click", swapLine);
+  document.getElementById("customBg").addEventListener("change", onCustomBg);
+  document.getElementById("customThumb").addEventListener("click", pickCustomBg);
   document.getElementById("addLine").addEventListener("click", () => {
     const note = createNote({ x: 0.08, y: 0.62, w: 0.46, html: sentenceTemplate(), size: 34 });
     placeWithoutOverlap(note);
@@ -1682,6 +2344,7 @@ async function init() {
   });
   document.getElementById("preview").addEventListener("click", () => {
     const on = document.body.classList.toggle("previewing");
+    closePops();
     syncPreviewButton();
     endEdit();
     if (on) select(null);
@@ -1716,15 +2379,18 @@ async function init() {
   document.addEventListener("selectionchange", rememberSelection);
   document.addEventListener("keydown", onKeyDown);
   document.addEventListener("pointerdown", (event) => {
-    if (event.target.closest(".note") || event.target.closest(".side") || event.target.closest(".top") || event.target.closest(".dock")) return;
+    if (!event.target.closest(".pop, .pop-trigger, #wordSearch")) closePops();
+    if (event.target.closest(".note") || event.target.closest(".side") || event.target.closest(".top") || event.target.closest(".dock") || event.target.closest(".pop")) return;
     endEdit();
     select(null);
   });
   window.addEventListener("resize", () => {
     fit();
     centerActiveThumb(false);
+    closePops();
   });
-  new ResizeObserver(() => fit()).observe(stage);
+  document.querySelector(".side").addEventListener("scroll", () => closePops(), { passive: true });
+  new ResizeObserver(() => fit()).observe(document.getElementById("stageFit") || stage);
 }
 
 init().catch((err) => {

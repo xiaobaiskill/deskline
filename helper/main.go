@@ -45,6 +45,7 @@ func main() {
 			fmt.Println(serveErr)
 		}
 	}()
+	maybeOfferLogin()
 	notify("换屏小助手已在后台运行。回到网页再点「更换屏幕」。")
 	select {}
 }

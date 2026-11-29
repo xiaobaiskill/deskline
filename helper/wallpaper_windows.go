@@ -6,11 +6,58 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 )
 
 func systemName() string { return "windows" }
+
+func maybeOfferLogin() {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	dir := filepath.Join(home, "Pictures", "Deskline")
+	if err = os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	flag := filepath.Join(dir, "login-asked")
+	if _, err = os.Stat(flag); err == nil {
+		return
+	}
+	if err = os.WriteFile(flag, []byte("1"), 0o644); err != nil {
+		return
+	}
+	if !askYes("开机后在后台运行换屏小助手？") {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	appData := os.Getenv("APPDATA")
+	if appData == "" {
+		return
+	}
+	startup := filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "Deskline.vbs")
+	quoted := strings.ReplaceAll(exe, `"`, `""`)
+	script := "Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"" + quoted + "\"\"\", 0, False\r\n"
+	_ = os.WriteFile(startup, []byte(script), 0o644)
+}
+
+func askYes(text string) bool {
+	title, err := syscall.UTF16PtrFromString("Deskline")
+	if err != nil {
+		return false
+	}
+	body, err := syscall.UTF16PtrFromString(text)
+	if err != nil {
+		return false
+	}
+	ret, _, _ := messageBoxW.Call(0, uintptr(unsafe.Pointer(body)), uintptr(unsafe.Pointer(title)), 0x24)
+	return ret == 6
+}
 
 func notify(text string) {
 	title, err := syscall.UTF16PtrFromString("Deskline")

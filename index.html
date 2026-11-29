@@ -4,23 +4,24 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Deskline · 英语壁纸</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f3ecdf'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='16' font-family='Georgia' fill='%23181614'%3ED%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="style.css?v=20261126.3" />
+  <link rel="icon" href="logo.svg" />
+  <link rel="stylesheet" href="style.css?v=20261129.11" />
 </head>
 <body>
   <header class="top">
     <div class="brand">
-      <span class="mark" aria-hidden="true">D</span>
+      <img class="mark" src="logo.svg" alt="" width="32" height="32" />
       <strong>Deskline</strong>
     </div>
     <div class="top-actions">
       <button type="button" class="btn" id="preview">预览</button>
       <button type="button" class="btn" id="download">下载换屏小助手</button>
       <button type="button" class="btn primary" id="apply" title="交给本机助手设为桌面（⌘↩）">更换屏幕</button>
-      <select id="lang" class="menu-select lang-select" aria-label="语言">
-        <option value="zh">中文</option>
-        <option value="en">English</option>
-      </select>
+      <button type="button" class="pop-trigger lang-trigger" id="lang" aria-haspopup="true" aria-expanded="false" aria-controls="langMenu">中文</button>
+      <div class="pop" id="langMenu" hidden>
+        <button type="button" data-lang="zh">中文</button>
+        <button type="button" data-lang="en">English</button>
+      </div>
     </div>
   </header>
 
@@ -28,21 +29,31 @@
     <aside class="side panel">
       <section class="panel-block">
         <h2 id="screenHeading">屏幕设置</h2>
-        <select id="screenSize" class="menu-select screen-select"></select>
-        <form class="custom-size" id="customSize" hidden>
-          <input id="customW" inputmode="numeric" aria-label="宽度" />
-          <span>×</span>
-          <input id="customH" inputmode="numeric" aria-label="高度" />
-          <button type="submit" class="btn" id="useCustom">使用</button>
-        </form>
+        <button type="button" class="pop-trigger" id="screenSize" aria-haspopup="true" aria-expanded="false" aria-controls="screenMenu">1920×1080</button>
+        <div class="pop" id="screenMenu" hidden>
+          <div id="screenOptions"></div>
+          <form class="custom-size" id="customSize" hidden>
+            <input id="customW" inputmode="numeric" aria-label="宽度" />
+            <span>×</span>
+            <input id="customH" inputmode="numeric" aria-label="高度" />
+            <button type="submit" class="btn" id="useCustom">使用</button>
+          </form>
+        </div>
         <p id="meta">按你的屏幕尺寸生成壁纸</p>
       </section>
       <section class="panel-block">
         <h2 id="wordsHeading">海外单词</h2>
+        <input id="wordSearch" type="search" placeholder="查单词" autocomplete="off" enterkeyhint="search" />
+        <div id="wordHits" class="pop word-hits" hidden></div>
         <div class="deck-row">
-          <button type="button" class="btn" id="addJunior">初中 1500</button>
-          <button type="button" class="btn" id="addSenior">高中 2000</button>
+          <button type="button" class="btn" id="addJunior">初中</button>
+          <button type="button" class="btn" id="addSenior">高中</button>
         </div>
+        <div class="deck-row">
+          <button type="button" class="btn" id="todayFive">今日 5 词</button>
+          <button type="button" class="btn" id="reviewCount" title="到了该再看一次的单词">该复习 0</button>
+        </div>
+        <div id="reviewList" class="review-list" hidden></div>
       </section>
       <section class="panel-block editor-panel">
         <h2 id="textHeading">文本</h2>
@@ -51,6 +62,8 @@
           <button type="button" class="btn" id="addLine">句子</button>
         </div>
         <div class="format" id="format" aria-label="文字格式">
+          <button type="button" class="tool" id="speak" title="朗读这张单词卡">读</button>
+          <button type="button" class="tool" id="swapLine" title="换成另一句例句">换一句</button>
           <button type="button" class="tool" id="bold" title="加粗 ⌘B">B</button>
           <button type="button" class="tool italic" id="italic" title="斜体 ⌘I">I</button>
           <button type="button" class="tool under" id="underline" title="下划线 ⌘U">U</button>
@@ -69,10 +82,18 @@
     </aside>
 
     <main id="stage" class="panel">
-      <div id="scaler">
-        <div id="board">
-          <div class="bg-stack" id="bgStack"></div>
-          <div class="placeholder" id="placeholder" hidden>双击文字开始修改<br />拖动即可摆到任意位置</div>
+      <div class="corner-upload-wrap">
+        <button type="button" class="corner-upload" id="customThumb" aria-label="上传图片">
+          <svg class="corner-upload-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8v5.2M9.5 5.2 12 2.8l2.5 2.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><rect x="3.25" y="8.15" width="17.5" height="12.6" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3.9 16.7 8.3 12.9l2.4 2 3.1-3.2 6.3 5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <span class="corner-tip" id="customThumbTip">上传图片</span>
+      </div>
+      <div class="stage-fit" id="stageFit">
+        <div id="scaler">
+          <div id="board">
+            <div class="bg-stack" id="bgStack"></div>
+            <div class="placeholder" id="placeholder" hidden>双击文字开始修改<br />拖动即可摆到任意位置</div>
+          </div>
         </div>
       </div>
     </main>
@@ -98,7 +119,8 @@
       </div>
     </div>
   </div>
+  <input id="customBg" type="file" accept="image/*" hidden />
   <div id="toast" hidden role="status"></div>
-  <script src="app.js?v=20261126.3"></script>
+  <script src="app.js?v=20261129.10"></script>
 </body>
 </html>

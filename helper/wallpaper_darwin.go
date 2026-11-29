@@ -12,6 +12,8 @@ func systemName() string { return "mac" }
 
 func notify(string) {}
 
+func maybeOfferLogin() {}
+
 const appKitScript = `
 use framework "AppKit"
 use scripting additions
