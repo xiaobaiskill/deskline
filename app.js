@@ -1,5 +1,5 @@
-/* Deskline 20261129.10 */
-const PAGE_VERSION = "20261129.10";
+/* Deskline 20261129.13 */
+const PAGE_VERSION = "20261129.13";
 const STORAGE_KEY = "deskline.v1";
 const DESKS_KEY = "deskline.desks";
 const MEMORY_KEY = "deskline.memory";
@@ -2022,6 +2022,33 @@ function renderReview() {
   }
 }
 
+const NOVELTY_VOICE = /albert|bad news|bahh|bells|boing|bubbles|cellos|fred|good news|grandma|grandpa|jester|junior|organ|superstar|trinoids|whisper|wobble|zarvox|flo|shelley|sandy|samantha|kathy|karen|moira|tessa|rocko/;
+const ANNOUNCER_NAMES = ["reed", "alex", "daniel", "evan", "aaron", "nathan", "tom", "eddy", "gordon", "oliver", "arthur"];
+
+function voiceStem(voice) {
+  return String(voice.name || "").toLowerCase().replace(/\s*\(.*$/, "").trim();
+}
+
+function announcerVoice() {
+  const voices = window.speechSynthesis ? speechSynthesis.getVoices() : [];
+  const pool = voices.filter((voice) => /^en([_-]|$)/i.test(voice.lang || "") && !NOVELTY_VOICE.test(voiceStem(voice)));
+  for (const name of ANNOUNCER_NAMES) {
+    const matches = pool.filter((voice) => voiceStem(voice) === name);
+    const found = matches.find((voice) => /en-US/i.test(voice.lang || "")) || matches[0];
+    if (found) return found;
+  }
+  return pool.find((voice) => /en-US/i.test(voice.lang || "")) || pool[0] || null;
+}
+
+function tuneAnnouncer(utter, voice, rate) {
+  const picked = voice || announcerVoice();
+  utter.lang = picked ? picked.lang : "en-US";
+  if (picked) utter.voice = picked;
+  utter.rate = rate;
+  utter.pitch = 0.86;
+  utter.volume = 1;
+}
+
 function speakSelected() {
   const note = selectedNote();
   if (!note || !note.dataset.word) {
@@ -2032,15 +2059,32 @@ function speakSelected() {
     toast(t("noSpeech"));
     return;
   }
-  if (speechSynthesis.speaking) {
+  if (speechSynthesis.speaking || speechSynthesis.pending) {
     speechSynthesis.cancel();
     return;
   }
   const example = note.querySelector(".ex");
   const line = example ? example.textContent.trim() : "";
-  const utter = new SpeechSynthesisUtterance(line ? `${note.dataset.word}. ${line}` : note.dataset.word);
-  utter.lang = "en-US";
-  speechSynthesis.speak(utter);
+  const say = () => {
+    const voice = announcerVoice();
+    const word = new SpeechSynthesisUtterance(note.dataset.word);
+    tuneAnnouncer(word, voice, 0.78);
+    speechSynthesis.speak(word);
+    if (!line) return;
+    const sentence = new SpeechSynthesisUtterance(line);
+    tuneAnnouncer(sentence, voice, 0.88);
+    speechSynthesis.speak(sentence);
+  };
+  if (speechSynthesis.getVoices().length) {
+    say();
+    return;
+  }
+  const once = () => {
+    speechSynthesis.removeEventListener("voiceschanged", once);
+    say();
+  };
+  speechSynthesis.addEventListener("voiceschanged", once);
+  speechSynthesis.getVoices();
 }
 
 function articleFor(word) {
@@ -2242,6 +2286,7 @@ function setLanguage(next) {
 }
 
 async function init() {
+  if (window.speechSynthesis) speechSynthesis.getVoices();
   loadCanvasSize();
   loadDesks();
   loadMemory();
